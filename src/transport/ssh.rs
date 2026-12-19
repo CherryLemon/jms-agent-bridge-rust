@@ -379,11 +379,49 @@ impl Drop for ChannelReader {
     }
 }
 
+// One counter per gateway login, shared across target accounts and assets.
+// Reserve before sending so cancellation or an ambiguous disconnect cannot
+// restore an attempt that the gateway may already have counted.
+#[derive(Default)]
+struct PasswordAttempts(u8);
+
+impl PasswordAttempts {
+    fn check(&self) -> BridgeResult<()> {
+        if self.0 >= 5 {
+            return Err(BridgeError::config(
+                "SSH password attempts stopped after five submissions without success. Correct the credentials and restart the bridge.",
+            ));
+        }
+        Ok(())
+    }
+
+    fn authenticated(&mut self) {
+        self.0 = 0;
+    }
+
+    fn reserve(&mut self) -> BridgeResult<()> {
+        self.check()?;
+        self.0 += 1;
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct LoginGate(HashMap<String, PasswordAttempts>);
+
+impl LoginGate {
+    fn attempts(&mut self, host: &Host) -> BridgeResult<&mut PasswordAttempts> {
+        // connection_key already requires an explicit login for pooled hosts.
+        let login = host.login.as_ref().ok_or_else(|| BridgeError::config("missing gateway login"))?;
+        Ok(self.0.entry(login.clone()).or_default())
+    }
+}
+
 pub struct SshPool {
     cfg: Arc<BastionConfig>,
     settings: Arc<BridgeSettings>,
     connections: Mutex<HashMap<String, Arc<SshConnection>>>,
-    login_gate: tokio::sync::Mutex<()>,
+    login_gate: tokio::sync::Mutex<LoginGate>,
     last_login: Mutex<Option<Instant>>,
     failed_until: Mutex<HashMap<String, Instant>>,
     generations: Mutex<HashMap<String, u64>>,
@@ -397,7 +435,7 @@ impl SshPool {
             cfg,
             settings,
             connections: Mutex::new(HashMap::new()),
-            login_gate: tokio::sync::Mutex::new(()),
+            login_gate: tokio::sync::Mutex::new(LoginGate::default()),
             last_login: Mutex::new(None),
             failed_until: Mutex::new(HashMap::new()),
             generations: Mutex::new(HashMap::new()),
@@ -451,10 +489,12 @@ impl SshPool {
             return Ok(connection);
         }
         // One process-wide login gate: JumpServer rate-limits attempts per account.
-        let _gate = self.login_gate.lock().await;
+        let mut gate = self.login_gate.lock().await;
         if let Some(connection) = self.existing(&key) {
             return Ok(connection);
         }
+        let attempts = gate.attempts(host)?;
+        attempts.check()?;
         if let Some(until) = self
             .failed_until
             .lock()
@@ -476,7 +516,7 @@ impl SshPool {
         if pace > 0.0 {
             tokio::time::sleep(Duration::from_secs_f64(pace)).await;
         }
-        let connected = self.connect_once(host).await;
+        let connected = self.connect_once(host, attempts).await;
         *self.last_login.lock().expect("login lock") = Some(Instant::now());
         match connected {
             Ok(connection) => Ok(connection),
@@ -527,7 +567,11 @@ impl SshPool {
         }
     }
 
-    async fn connect_once(&self, host: &Host) -> BridgeResult<Arc<SshConnection>> {
+    async fn connect_once(
+        &self,
+        host: &Host,
+        attempts: &mut PasswordAttempts,
+    ) -> BridgeResult<Arc<SshConnection>> {
         let gateway = self.settings.gateway_host(&self.cfg)?;
         let port = self.cfg.ssh_port;
         let config = Arc::new(client::Config {
@@ -628,6 +672,7 @@ impl SshPool {
         if !matches!(result, Some(AuthResult::Success)) {
             if let Some(password) = &password {
                 let window = remaining_auth("password authentication")?;
+                attempts.reserve()?;
                 result = Some(
                     tokio::time::timeout(
                         window,
@@ -647,6 +692,7 @@ impl SshPool {
         }
         if !matches!(result, Some(AuthResult::Success)) {
             if let Some(password) = &password {
+                attempts.check()?;
                 // JumpServer may answer with a keyboard-interactive challenge instead of
                 // plain password auth; only the password and username prompts are filled in.
                 let window = remaining_auth("the interactive challenge")?;
@@ -672,9 +718,11 @@ impl SshPool {
                         KeyboardInteractiveAuthResponse::Failure { .. } => break,
                         KeyboardInteractiveAuthResponse::InfoRequest { prompts, .. } => {
                             let mut replies: Vec<String> = Vec::new();
+                            let mut sends_password = false;
                             for prompt in &prompts {
                                 let text = prompt.prompt.to_lowercase();
                                 if text.contains("password") || text.contains("密码") {
+                                    sends_password = true;
                                     replies.push(password.clone());
                                 } else if text.contains("username") || text.contains("login") {
                                     replies.push(user.clone());
@@ -683,6 +731,9 @@ impl SshPool {
                                 }
                             }
                             let window = remaining_auth("an interactive challenge round")?;
+                            if sends_password {
+                                attempts.reserve()?;
+                            }
                             response = tokio::time::timeout(
                                 window,
                                 handle.authenticate_keyboard_interactive_respond(replies),
@@ -704,11 +755,13 @@ credentials",
         }
         if !matches!(result, Some(AuthResult::Success)) {
             let _ = handle.disconnect(Disconnect::ByApplication, "", "").await;
+            attempts.check()?;
             return Err(BridgeError::config(
                 "SSH authentication failed; configure bastion.ssh_key or JMS_BRIDGE_SSH_PASSWORD",
             ));
         }
         let key = self.key(host)?;
+        attempts.authenticated();
         let generation = {
             let mut generations = self.generations.lock().expect("generation lock");
             let entry = generations.entry(key.clone()).or_insert(0);
@@ -1056,5 +1109,45 @@ mod proxy_command_tests {
         .expect("the proxy must keep answering while its stderr is noisy")
         .unwrap();
         assert_eq!(&buffer, b"still-alive\n");
+    }
+}
+
+#[cfg(test)]
+mod password_tests {
+    use super::*;
+
+    fn target(login: &str, id: &str) -> Host {
+        Host {
+            login: Some(login.into()),
+            account: Some(format!("user-{id}")),
+            asset_id: Some(id.into()),
+            ..Host::default()
+        }
+    }
+
+    #[test]
+    fn fifth_submission_blocks_fallback_and_other_targets() {
+        let mut gate = LoginGate::default();
+        for id in ["a", "b", "c", "d", "e"] {
+            gate.attempts(&target("alice", id)).unwrap().reserve().unwrap();
+        }
+        let attempts = gate.attempts(&target("alice", "e")).unwrap();
+        assert!(attempts.reserve().is_err());
+        assert!(gate.attempts(&target("alice", "f")).unwrap().check().is_err());
+        assert!(gate.attempts(&target("bob", "a")).unwrap().reserve().is_ok());
+    }
+
+    #[test]
+    fn checking_without_submitting_does_not_consume_attempts() {
+        let mut attempts = PasswordAttempts::default();
+        for _ in 0..10 {
+            attempts.check().unwrap();
+        }
+        for _ in 0..5 {
+            attempts.reserve().unwrap();
+        }
+        assert!(attempts.reserve().is_err());
+        attempts.authenticated();
+        attempts.reserve().unwrap();
     }
 }
